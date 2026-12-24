@@ -186,6 +186,14 @@ def predict(image_resized):
         preds = preds[0]
     if preds.shape != (len(CLASS_NAMES),) or not np.isfinite(preds).all():
         raise ValueError(f"Model returned invalid predictions with shape {preds.shape}")
+
+    # Accept both probability and raw-logit exports. This keeps the UI and
+    # argmax behavior identical when a model backend does not preserve softmax.
+    preds = preds.astype(np.float64)
+    if (np.min(preds) < 0 or not np.allclose(preds.sum(), 1.0, rtol=1e-3, atol=1e-5)):
+        preds = preds - np.max(preds)
+        preds = np.exp(preds)
+        preds = preds / preds.sum()
     return preds
 
 
@@ -440,7 +448,7 @@ def batch_analysis(images):
     counts = {name: 0 for name in CLASS_NAMES}
     for r in results:
         for name in CLASS_NAMES:
-            if name in r:
+            if r.startswith("**Image ") and f":** {name} (" in r:
                 counts[name] += 1
     summary += "\n\n---\n### Distribution\n"
     for name, count in counts.items():
