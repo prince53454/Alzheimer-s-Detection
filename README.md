@@ -40,7 +40,7 @@ Deep learning model for classifying brain MRI scans into Alzheimer's disease sta
 3. **Connect your GitHub repo**: `https://github.com/prince53454/Alzheimer-s-Detection`
 4. **Configure the service**:
    - **Name**: `alzheimer-detection`
-   - **Runtime**: `Docker`
+   - **Runtime**: `Python 3`
    - **Plan**: `Free`
 5. **Click "Create Web Service"** and wait ~3-5 minutes — done!
 
@@ -97,13 +97,16 @@ python train.py
 
 ## Running the Web App Locally
 
-After training (or placing `resnet_normalized.h5` in this directory):
+The web app uses `model.onnx` and attempts `model.tflite` if ONNX cannot load
+(a TFLite runtime must also be installed for that fallback). Training writes
+`resnet_normalized.h5`, but the web app does not load that H5 file directly;
+replacing it alone will not update deployed predictions.
 
 ```bash
 python app.py
 ```
 
-This launches a Gradio interface at **http://127.0.0.1:7870** where you can upload brain MRI images and get predictions with Grad-CAM heatmaps.
+This launches a Gradio interface at **http://127.0.0.1:8080** where you can upload brain MRI images and get predictions.
 
 > 💡 For a **permanent, always-accessible link**, deploy to Hugging Face Spaces using the instructions above.
 
@@ -123,6 +126,9 @@ Upload `train.ipynb` to Google Colab and run all cells. The notebook handles:
 - **Gradio Web Interface**: Easy-to-use browser-based prediction tool
 
 ## Results
-- **Overall Accuracy**: ~94%
-- **ModerateDemented Recall**: 1.00 (no missed severe cases)
-- Key challenge: distinguishing VeryMildDemented vs NonDemented
+The repository previously reported approximately 94% accuracy and 1.00
+ModerateDemented recall on its supplied test folder. These figures have not been
+independently reproduced or verified against the ONNX/TFLite artifacts used by
+the app. The training setup uses an augmented training folder and an original
+test folder without a patient-level split or augmentation-overlap check, so
+these scores should not be treated as evidence of generalization to new scans.

@@ -1,6 +1,6 @@
 """
 Alzheimer's Diagnostic AI — Lightweight Web Interface
-Uses TFLite for inference to fit within free-tier memory limits (512MB).
+Uses ONNX inference with TFLite fallback for lightweight deployment.
 """
 
 import os
@@ -11,9 +11,8 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from datetime import datetime
+from threading import Lock
 
-# ─── ONNX Runtime ────────────────────────────────────────────────────────────
-import onnxruntime as ort
 import gradio as gr
 
 # ─── Constants ────────────────────────────────────────────────────────────────
@@ -40,54 +39,182 @@ CLASS_COLORS = {
 
 # ─── Setup ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(SCRIPT_DIR, 'model.tflite')
-
-# ─── Model Loading ────────────────────────────────────────────────────────────
 ONNX_PATH = os.path.join(SCRIPT_DIR, 'model.onnx')
 TFLITE_PATH = os.path.join(SCRIPT_DIR, 'model.tflite')
 
-print(f"Loading model...")
-session = None
-input_name = None
 
-if os.path.exists(ONNX_PATH):
-    try:
-        session = ort.InferenceSession(ONNX_PATH)
-        input_name = session.get_inputs()[0].name
-        print(f"ONNX model loaded: {ONNX_PATH}")
-    except Exception as e:
-        print(f"Error loading ONNX model: {e}")
-elif os.path.exists(TFLITE_PATH):
-    try:
-        # Fallback to TFLite if available
+def _format_model_input(image_batch, shape):
+    """Match the model's declared channel layout while preserving training scale."""
+    if len(shape) != 4:
+        raise ValueError(f"Expected a rank-4 model input, got shape {shape}")
+    dimensions = tuple(
+        int(dim) if isinstance(dim, (int, np.integer)) and dim > 0 else None
+        for dim in shape[1:]
+    )
+    if dimensions == (IMG_SIZE[0], IMG_SIZE[1], 3):
+        return image_batch
+    if dimensions == (3, IMG_SIZE[0], IMG_SIZE[1]) or (
+        dimensions[0] == 3 and dimensions[1:] == (None, None)
+    ):
+        return np.transpose(image_batch, (0, 3, 1, 2))
+    if dimensions in ((None, None, None), (None, None, 3)):
+        return image_batch
+    raise ValueError(
+        f"Model input shape {shape} does not match expected "
+        f"(batch, {IMG_SIZE[0]}, {IMG_SIZE[1]}, 3)"
+    )
+
+
+# ─── Model Loading ────────────────────────────────────────────────────────────
+print("Loading model...")
+session = None
+interpreter = None
+input_name = None
+tflite_lock = Lock()
+
+def load_model():
+    """Load ONNX first, then try TFLite if ONNX is unavailable or invalid."""
+    global session, interpreter, input_name, input_details, output_details, model_backend
+
+    errors = []
+    if os.path.isfile(ONNX_PATH):
         try:
-            import tflite_runtime.interpreter as tflite
-        except ImportError:
-            import tensorflow.lite.python.interpreter as tflite
-        interpreter = tflite.Interpreter(model_path=TFLITE_PATH)
-        interpreter.allocate_tensors()
-        input_details = interpreter.get_input_details()
-        output_details = interpreter.get_output_details()
-        session = 'tflite'
-        print(f"TFLite model loaded: {TFLITE_PATH}")
-    except Exception as e:
-        print(f"Error loading TFLite model: {e}")
-else:
-    print(f"Warning: No model found at {ONNX_PATH} or {TFLITE_PATH}")
+            import onnxruntime as ort
+
+            candidate = ort.InferenceSession(
+                ONNX_PATH, providers=["CPUExecutionProvider"]
+            )
+            if len(candidate.get_inputs()) != 1 or not candidate.get_outputs():
+                raise ValueError("ONNX model must have one input and at least one output")
+            model_input = candidate.get_inputs()[0]
+            _format_model_input(
+                np.empty((1, IMG_SIZE[0], IMG_SIZE[1], 3), dtype=np.float32),
+                model_input.shape,
+            )
+            if model_input.type not in ("tensor(float)", "tensor(float16)", "tensor(double)"):
+                raise ValueError(f"Unsupported ONNX input type: {model_input.type}")
+            session = candidate
+            input_name = model_input.name
+            model_backend = "onnx"
+            print(f"ONNX model loaded: {ONNX_PATH}")
+            return
+        except Exception as e:
+            errors.append(f"ONNX: {e}")
+
+    if os.path.isfile(TFLITE_PATH):
+        try:
+            try:
+                import tflite_runtime.interpreter as tflite
+            except ImportError:
+                import tensorflow.lite.python.interpreter as tflite
+
+            interpreter = tflite.Interpreter(model_path=TFLITE_PATH)
+            interpreter.allocate_tensors()
+            input_details = interpreter.get_input_details()
+            output_details = interpreter.get_output_details()
+            if len(input_details) != 1 or not output_details:
+                raise ValueError("TFLite model must have one input and at least one output")
+            _format_model_input(
+                np.empty((1, IMG_SIZE[0], IMG_SIZE[1], 3), dtype=np.float32),
+                input_details[0]["shape"],
+            )
+            model_backend = "tflite"
+            print(f"TFLite model loaded: {TFLITE_PATH}")
+            return
+        except Exception as e:
+            errors.append(f"TFLite: {e}")
+
+    model_backend = None
+    details = "; ".join(errors) if errors else "no model file was found"
+    print(f"ERROR: Unable to load an inference model ({details})")
+
+
+input_details = None
+output_details = None
+model_backend = None
+load_model()
 
 
 # ─── Prediction ───────────────────────────────────────────────────────────────
 def predict(image_resized):
-    """Run inference on a preprocessed image array."""
-    img = image_resized.astype(np.float32)
+    """Run inference on a preprocessed RGB image using the model's input format."""
+    if model_backend is None:
+        raise RuntimeError("No inference model is loaded; check the Render build and startup logs.")
+    img = np.asarray(image_resized, dtype=np.float32)
+    if img.shape != (IMG_SIZE[0], IMG_SIZE[1], 3):
+        raise ValueError(f"Expected image shape {(IMG_SIZE[0], IMG_SIZE[1], 3)}, got {img.shape}")
     img = np.expand_dims(img, axis=0)
-    if session == 'tflite':
-        interpreter.set_tensor(input_details[0]['index'], img)
-        interpreter.invoke()
-        preds = interpreter.get_tensor(output_details[0]['index'])
+
+    if model_backend == "tflite":
+        detail = input_details[0]
+        img = _format_model_input(img, detail["shape"])
+        dtype = detail["dtype"]
+        if np.issubdtype(dtype, np.integer):
+            scale, zero_point = detail.get("quantization", (0.0, 0))
+            if scale <= 0:
+                raise ValueError("Quantized TFLite input is missing a valid scale")
+            img = np.round(img / scale + zero_point)
+            limits = np.iinfo(dtype)
+            img = np.clip(img, limits.min, limits.max).astype(dtype)
+        else:
+            img = img.astype(dtype)
+        with tflite_lock:
+            interpreter.set_tensor(detail["index"], img)
+            interpreter.invoke()
+            output_detail = output_details[0]
+            preds = interpreter.get_tensor(output_detail["index"])
+        if np.issubdtype(preds.dtype, np.integer):
+            scale, zero_point = output_detail.get("quantization", (0.0, 0))
+            if scale <= 0:
+                raise ValueError("Quantized TFLite output is missing a valid scale")
+            preds = (preds.astype(np.float32) - zero_point) * scale
     else:
+        input_meta = session.get_inputs()[0]
+        img = _format_model_input(img, input_meta.shape)
+        input_dtype = {
+            "tensor(float)": np.float32,
+            "tensor(float16)": np.float16,
+            "tensor(double)": np.float64,
+        }.get(input_meta.type)
+        if input_dtype is None:
+            raise ValueError(f"Unsupported ONNX input type: {input_meta.type}")
+        img = img.astype(input_dtype)
         preds = session.run(None, {input_name: img})[0]
-    return preds[0]
+
+    preds = np.asarray(preds)
+    if preds.shape == (1, len(CLASS_NAMES)):
+        preds = preds[0]
+    if preds.shape != (len(CLASS_NAMES),) or not np.isfinite(preds).all():
+        raise ValueError(f"Model returned invalid predictions with shape {preds.shape}")
+    return preds
+
+
+def _to_rgb_image(image):
+    """Convert Gradio arrays, PIL images, or uploaded file paths to RGB."""
+    if isinstance(image, (str, os.PathLike)):
+        with Image.open(image) as opened:
+            return opened.convert("RGB")
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    pixels = np.asarray(image)
+    if pixels.ndim != 2 and not (pixels.ndim == 3 and pixels.shape[2] in (3, 4)):
+        raise ValueError(f"Unsupported image shape: {pixels.shape}")
+    if np.issubdtype(pixels.dtype, np.floating):
+        if pixels.size and pixels.min() >= 0 and pixels.max() <= 1:
+            pixels = pixels * 255
+        pixels = np.clip(pixels, 0, 255).astype(np.uint8)
+    elif pixels.dtype != np.uint8:
+        pixels = np.clip(pixels, 0, 255).astype(np.uint8)
+    return Image.fromarray(pixels).convert("RGB")
+
+
+def preprocess_image(image):
+    """Use the same RGB, bilinear resize and 0-255 scale as model training."""
+    resampling = getattr(Image, "Resampling", Image)
+    resized = _to_rgb_image(image).resize(
+        (IMG_SIZE[1], IMG_SIZE[0]), resample=resampling.BILINEAR
+    )
+    return np.asarray(resized, dtype=np.float32)
 
 
 def make_placeholder(title="Not Available"):
@@ -149,7 +276,7 @@ def create_preprocessing_preview(image):
         axes[0].axis('off')
         axes[0].set_facecolor('#1a1a2e')
 
-        resized = np.array(Image.fromarray(image.astype('uint8')).resize((IMG_SIZE[1], IMG_SIZE[0])))
+        resized = preprocess_image(image).astype(np.uint8)
         axes[1].imshow(resized)
         axes[1].set_title(f'Resized {IMG_SIZE}', color='white', fontsize=12, fontweight='bold')
         axes[1].axis('off')
@@ -256,13 +383,13 @@ def create_severity_gauge(prediction_idx):
 def full_analysis(image):
     if image is None:
         return None, None, "### No image uploaded.", None, None, None
-    if session is None:
+    if model_backend is None:
         return None, None, "### Error: Model not loaded.", None, None, None
 
     # Run prediction (most critical)
     try:
-        img_pil = Image.fromarray(image.astype('uint8'))
-        img_resized = np.array(img_pil.resize((IMG_SIZE[1], IMG_SIZE[0])))
+        original_image = np.asarray(_to_rgb_image(image))
+        img_resized = preprocess_image(original_image)
         preds = predict(img_resized)
         idx = int(np.argmax(preds))
         label = CLASS_NAMES[idx]
@@ -270,9 +397,9 @@ def full_analysis(image):
 
         severity_text = ['Normal', 'Very Mild', 'Mild', 'Moderate'][CLASS_SEVERITY[label]]
         result_markdown = f"""
-### Diagnosis: **{label}**
+### Predicted class: **{label}**
 **Severity Level:** {severity_text}
-**AI Confidence:** {conf:.2f}%
+**Model score:** {conf:.2f}%
 **Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
 ---
@@ -282,8 +409,8 @@ def full_analysis(image):
         return None, None, f"### Prediction Error\n```\n{str(e)}\n```", None, None, None
 
     # Generate visualizations (each independently failsafe)
-    attention_img = create_attention_map(image)
-    preprocess_img = create_preprocessing_preview(image)
+    attention_img = create_attention_map(original_image)
+    preprocess_img = create_preprocessing_preview(original_image)
     confidence_chart = create_confidence_chart(preds)
     severity_img = create_severity_gauge(idx)
 
@@ -299,14 +426,12 @@ def batch_analysis(images):
         if img_path is None:
             continue
         try:
-            img = np.array(Image.open(img_path))
-            img_pil = Image.fromarray(img)
-            img_resized = np.array(img_pil.resize((IMG_SIZE[1], IMG_SIZE[0])))
+            img_resized = preprocess_image(img_path)
             preds = predict(img_resized)
             idx = int(np.argmax(preds))
             label = CLASS_NAMES[idx]
             conf = float(preds[idx]) * 100
-            results.append(f"**Image {i+1}:** {label} ({conf:.1f}%)")
+            results.append(f"**Image {i+1}:** {label} (model score: {conf:.1f}%)")
         except Exception as e:
             results.append(f"**Image {i+1}:** Error - {str(e)}")
 
@@ -402,10 +527,10 @@ with gr.Blocks(css=custom_css, title="Alzheimer's Diagnostic AI", theme=gr.theme
                     gr.Markdown("### Model Info")
                     gr.HTML("""
                     <div class="info-card">
-                        <strong>Architecture:</strong> ResNet50 (TFLite)<br>
+                        <strong>Architecture:</strong> ResNet50<br>
                         <strong>Input Size:</strong> 176 × 208 pixels<br>
                         <strong>Classes:</strong> 4 Alzheimer's stages<br>
-                        <strong>Inference:</strong> ONNX Runtime (lightweight)
+                        <strong>Inference:</strong> ONNX Runtime (TFLite fallback if its runtime is installed)
                     </div>
                     """)
 
@@ -416,7 +541,7 @@ with gr.Blocks(css=custom_css, title="Alzheimer's Diagnostic AI", theme=gr.theme
                         preprocess_output = gr.Image(label="Preprocessing Pipeline", height=300)
                     result_text = gr.Markdown(value="*Upload an image and click Analyze...*", elem_classes=['result-box'])
                     with gr.Row():
-                        confidence_output = gr.Image(label="Class Probabilities", height=250)
+                        confidence_output = gr.Image(label="Class Scores", height=250)
                         severity_output = gr.Image(label="Severity Assessment", height=250)
 
             analyze_btn.click(
@@ -459,7 +584,7 @@ with gr.Blocks(css=custom_css, title="Alzheimer's Diagnostic AI", theme=gr.theme
             ### Technical Details
             - **Input**: Brain MRI (any resolution, resized to 176×208)
             - **Architecture**: ResNet50 (frozen base) + Dense(4, softmax)
-            - **Inference**: ONNX Runtime (lightweight)
+            - **Inference**: ONNX Runtime; TFLite fallback when its runtime is installed
             - **Dataset**: ~33,000 brain MRI scans
             """)
 
